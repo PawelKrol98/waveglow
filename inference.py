@@ -29,10 +29,11 @@ from scipy.io.wavfile import write
 import torch
 from mel2samp import files_to_list, MAX_WAV_VALUE
 from denoiser import Denoiser
+import numpy as np
 
 
 def main(mel_files, waveglow_path, sigma, output_dir, sampling_rate, is_fp16,
-         denoiser_strength):
+         denoiser_strength, npy_file, is_decibel):
     mel_files = files_to_list(mel_files)
     waveglow = torch.load(waveglow_path)['model']
     waveglow = waveglow.remove_weightnorm(waveglow)
@@ -46,7 +47,16 @@ def main(mel_files, waveglow_path, sigma, output_dir, sampling_rate, is_fp16,
 
     for i, file_path in enumerate(mel_files):
         file_name = os.path.splitext(os.path.basename(file_path))[0]
-        mel = torch.load(file_path)
+        mel = None
+        if npy_file:
+            mel = np.load(file_path)
+            if not is_decibel:
+                min_level_db = -11
+                mel = np.clip(mel, 0, 1) * -min_level_db + min_level_db
+            print("max: {}, min {}".format(np.max(mel), np.min(mel)))
+            mel = torch.from_numpy(mel)
+        else:
+            mel = torch.load(file_path)
         mel = torch.autograd.Variable(mel.cuda())
         mel = torch.unsqueeze(mel, 0)
         mel = mel.half() if is_fp16 else mel
@@ -59,7 +69,7 @@ def main(mel_files, waveglow_path, sigma, output_dir, sampling_rate, is_fp16,
         audio = audio.cpu().numpy()
         audio = audio.astype('int16')
         audio_path = os.path.join(
-            output_dir, "{}_synthesis.wav".format(file_name))
+            output_dir, "{}.wav".format(file_name))
         write(audio_path, sampling_rate, audio)
         print(audio_path)
 
@@ -77,8 +87,12 @@ if __name__ == "__main__":
     parser.add_argument("--is_fp16", action="store_true")
     parser.add_argument("-d", "--denoiser_strength", default=0.0, type=float,
                         help='Removes model bias. Start with 0.1 and adjust')
+    parser.add_argument("-n", "--npy_file", action='store_true',
+                        help='numpy array file format')
+    parser.add_argument("-db", "--decibel", action='store_true',
+                        help='true if input in decibel scale')
 
     args = parser.parse_args()
 
     main(args.filelist_path, args.waveglow_path, args.sigma, args.output_dir,
-         args.sampling_rate, args.is_fp16, args.denoiser_strength)
+         args.sampling_rate, args.is_fp16, args.denoiser_strength, args.npy_file, args.decibel)

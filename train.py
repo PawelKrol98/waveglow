@@ -36,7 +36,7 @@ from torch.utils.data.distributed import DistributedSampler
 
 from torch.utils.data import DataLoader
 from glow import WaveGlow, WaveGlowLoss
-from mel2samp import Mel2Samp
+from mel2samp import Mel2Samp, files_to_list
 
 def load_checkpoint(checkpoint_path, model, optimizer):
     assert os.path.isfile(checkpoint_path)
@@ -91,8 +91,12 @@ def train(num_gpus, rank, group_name, output_directory, epochs, learning_rate,
         iteration += 1  # next iteration is iteration + 1
 
     trainset = Mel2Samp(**data_config)
+    import copy
+    testset = copy.deepcopy(trainset)
+    testset.audio_files = files_to_list('val_files.txt')
     # =====START: ADDED FOR DISTRIBUTED======
     train_sampler = DistributedSampler(trainset) if num_gpus > 1 else None
+    test_sampler = DistributedSampler(testset) if num_gpus > 1 else None
     # =====END:   ADDED FOR DISTRIBUTED======
     train_loader = DataLoader(trainset, num_workers=1, shuffle=False,
                               sampler=train_sampler,
@@ -100,6 +104,12 @@ def train(num_gpus, rank, group_name, output_directory, epochs, learning_rate,
                               pin_memory=False,
                               drop_last=True)
 
+    test_loader = DataLoader(testset, num_workers=1, shuffle=False,
+                              sampler=test_sampler,
+                              batch_size=batch_size,
+                              pin_memory=False,
+                              drop_last=True)
+    
     # Get shared output_directory ready
     if rank == 0:
         if not os.path.isdir(output_directory):
@@ -144,6 +154,21 @@ def train(num_gpus, rank, group_name, output_directory, epochs, learning_rate,
 
             if (iteration % iters_per_checkpoint == 0):
                 if rank == 0:
+                    for val_batch in test_loader:
+                        model.zero_grad()
+                        val_mel, val_audio = val_batch
+                        val_mel = torch.autograd.Variable(val_mel.cuda())
+                        val_audio = torch.autograd.Variable(val_audio.cuda())
+                        val_outputs = model((val_mel, val_audio))
+
+                        val_loss = criterion(val_outputs)
+                        if num_gpus > 1:
+                            val_reduced_loss = reduce_tensor(val_loss.data, num_gpus).item()
+                        else:
+                            val_reduced_loss = val_loss.item()
+                    print("val {}:\t{:.9f}".format(iteration, val_reduced_loss))
+                    if with_tensorboard and rank == 0:
+                        logger.add_scalar('val_training_loss', val_reduced_loss, i + len(train_loader) * epoch)
                     checkpoint_path = "{}/waveglow_{}".format(
                         output_directory, iteration)
                     save_checkpoint(model, optimizer, learning_rate, iteration,
